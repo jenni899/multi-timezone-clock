@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Multi Timezone Digital Clock</title>
+<style>
+  :root{--bg:#0f1724;--card:#0b1220;--muted:#9aa4b2;--accent:#6ee7b7}
+  html,body{height:100%;margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,"Helvetica Neue",Arial;background:linear-gradient(180deg,#071021 0%,#071827 100%);color:#e6eef6}
+  .wrap{max-width:920px;margin:36px auto;padding:20px}
+  header{display:flex;align-items:center;justify-content:space-between;gap:12px}
+  h1{font-size:1.25rem;margin:0}
+  .controls{display:flex;gap:8px;align-items:center}
+  .card{background:linear-gradient(180deg,rgba(255,255,255,0.02),transparent);border:1px solid rgba(255,255,255,0.03);padding:14px;border-radius:10px;margin-top:16px;display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:12px}
+  .clock{background:var(--card);padding:12px;border-radius:8px;box-shadow:0 6px 20px rgba(2,6,23,0.6);min-height:84px;position:relative}
+  .tz{font-weight:700;font-size:0.95rem}
+  .muted{color:var(--muted);font-size:0.85rem}
+  .time{font-size:1.5rem;margin-top:6px;font-variant-numeric:tabular-nums}
+  .small{font-size:0.85rem;color:var(--muted)}
+  button{background:transparent;color:var(--accent);border:1px solid rgba(110,231,183,0.15);padding:6px 8px;border-radius:8px;cursor:pointer}
+  input,select{padding:8px;border-radius:8px;border:1px solid rgba(255,255,255,0.06);background:rgba(255,255,255,0.02);color:inherit}
+  .row{display:flex;gap:8px;align-items:center}
+  .remove{position:absolute;right:8px;top:8px;background:transparent;border:none;color:#ff9b9b;cursor:pointer;font-weight:700}
+  footer{margin-top:18px;color:var(--muted);font-size:0.85rem}
+  @media (max-width:520px){.controls{flex-direction:column;align-items:stretch} .card{grid-template-columns:repeat(auto-fill,minmax(160px,1fr))}}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Digital Clocks — Multiple Time Zones</h1>
+    <div class="controls">
+      <label class="small muted" style="margin-right:6px">24-hour</label>
+      <input id="hourToggle" type="checkbox" title="Toggle 12/24 hour" checked>
+    </div>
+  </header>
+
+  <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+    <input id="tzInput" list="tzlist" placeholder="Add IANA timezone (e.g. Asia/Kolkata)" style="min-width:260px">
+    <datalist id="tzlist"></datalist>
+    <button id="addBtn">Add timezone</button>
+    <button id="resetBtn" title="Restore defaults">Reset</button>
+  </div>
+
+  <div class="card" id="clocks"></div>
+
+  <footer>
+    Tip: You can add any IANA timezone name (e.g. "America/Los_Angeles", "Europe/Berlin"). The list is populated with common zones and (if supported) the browser's supported timeZone list.
+  </footer>
+</div>
+
+<script>
+(() => {
+  const defaultZones = [
+    'UTC',
+    Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+    'America/New_York',
+    'America/Los_Angeles',
+    'Europe/London',
+    'Europe/Paris',
+    'Asia/Kolkata',
+    'Asia/Tokyo',
+    'Australia/Sydney'
+  ].filter((v,i,s)=>v && s.indexOf(v)===i);
+
+  const STORAGE_KEY = 'multi-tz-clocks-v1';
+  const clocksEl = document.getElementById('clocks');
+  const tzInput = document.getElementById('tzInput');
+  const tzListEl = document.getElementById('tzlist');
+  const addBtn = document.getElementById('addBtn');
+  const resetBtn = document.getElementById('resetBtn');
+  const hourToggle = document.getElementById('hourToggle');
+
+  function loadZones(){
+    try{
+      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY));
+      return Array.isArray(saved) && saved.length ? saved : defaultZones.slice();
+    }catch(e){ return defaultZones.slice(); }
+  }
+  function saveZones(list){ localStorage.setItem(STORAGE_KEY, JSON.stringify(list)); }
+
+  // Populate datalist with common and (if available) all supported timeZones
+  const common = [
+    'UTC','Europe/London','Europe/Paris','Europe/Berlin','Europe/Moscow',
+    'America/New_York','America/Chicago','America/Denver','America/Los_Angeles','America/Sao_Paulo',
+    'Asia/Kolkata','Asia/Shanghai','Asia/Tokyo','Asia/Hong_Kong','Asia/Singapore',
+    'Australia/Sydney','Pacific/Auckland'
+  ];
+  const supported = (Intl.supportedValuesOf && typeof Intl.supportedValuesOf === 'function')
+    ? Intl.supportedValuesOf('timeZone')
+    : [];
+  const uniqueZones = Array.from(new Set([...common, ...supported])).slice(0,1200);
+  uniqueZones.forEach(tz => {
+    const opt = document.createElement('option'); opt.value = tz; tzListEl.appendChild(opt);
+  });
+
+  let zones = loadZones();
+
+  // Utility: format time for timezone
+  function formatParts(date, timeZone, hour12){
+    const fmt = new Intl.DateTimeFormat(undefined, {
+      timeZone,
+      hour: '2-digit', minute:'2-digit', second:'2-digit',
+      year:'numeric', month:'short', day:'2-digit', weekday:'short',
+      hour12
+    });
+    return fmt.formatToParts(date).reduce((acc,p)=>{ if(p.type!=='literal') acc[p.type]=p.value; return acc; }, {});
+  }
+
+  // Compute offset in minutes between zone and UTC for given instant
+  function tzOffsetMinutes(timeZone, date=new Date()){
+    // formatToParts for zone to get local components
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone,
+      year:'numeric', month:'2-digit', day:'2-digit',
+      hour:'2-digit', minute:'2-digit', second:'2-digit', hour12:false
+    }).formatToParts(date).reduce((a,p)=>{ if(p.type!=='literal') a[p.type]=p.value; return a; }, {});
+    const y = +parts.year, m = +parts.month-1, d = +parts.day, h = +parts.hour, min = +parts.minute, s = +parts.second;
+    const tsForZone = Date.UTC(y,m,d,h,min,s);
+    return Math.round((tsForZone - date.getTime())/60000); // minutes ahead of UTC
+  }
+
+  function fmtOffset(mins){
+    const sign = mins >= 0 ? '+' : '-';
+    const m = Math.abs(mins);
+    const hh = String(Math.floor(m/60)).padStart(2,'0');
+    const mm = String(m%60).padStart(2,'0');
+    return `UTC${sign}${hh}:${mm}`;
+  }
+
+  function render(){
+    clocksEl.innerHTML = '';
+    const now = new Date();
+    const hour12 = !hourToggle.checked ? false : false; // we'll control 24-hour via hourToggle.checked (true => 24h)
+    // We want checked = 24-hour; so pass hour12 = !checked
+    const useHour12 = !hourToggle.checked;
+    zones.forEach((tz, idx) => {
+      const c = document.createElement('div'); c.className='clock';
+      const removeBtn = document.createElement('button'); removeBtn.textContent = '✕'; removeBtn.className='remove';
+      removeBtn.title = 'Remove timezone';
+      removeBtn.onclick = ()=>{ zones.splice(idx,1); saveZones(zones); render(); };
+      c.appendChild(removeBtn);
+
+      const name = document.createElement('div'); name.className='tz'; name.textContent = tz;
+      c.appendChild(name);
+
+      const parts = formatParts(now, tz, useHour12);
+      const timeStr = `${parts.hour}:${parts.minute}:${parts.second}${useHour12 ? (parts.dayPeriod ? ' ' + parts.dayPeriod : '') : ''}`;
+      const timeEl = document.createElement('div'); timeEl.className='time'; timeEl.textContent = timeStr;
+      c.appendChild(timeEl);
+
+      const dateEl = document.createElement('div'); dateEl.className='small muted'; dateEl.textContent = `${parts.weekday}, ${parts.day} ${parts.month} ${parts.year}`;
+      c.appendChild(dateEl);
+
+      // offset
+      try{
+        const off = tzOffsetMinutes(tz, now);
+        const offEl = document.createElement('div'); offEl.className='small'; offEl.textContent = fmtOffset(off);
+        c.appendChild(offEl);
+      }catch(e){
+        const offEl = document.createElement('div'); offEl.className='small'; offEl.textContent = 'Offset: n/a';
+        c.appendChild(offEl);
+      }
+
+      clocksEl.appendChild(c);
+    });
+
+    // If no zones, show hint
+    if(zones.length===0){
+      const hint = document.createElement('div'); hint.className='small muted'; hint.textContent = 'No time zones added. Use the input above to add an IANA time zone and press Add.';
+      clocksEl.appendChild(hint);
+    }
+  }
+
+  // Update loop
+  let tickTimer = null;
+  function startTimer(){
+    if(tickTimer) clearInterval(tickTimer);
+    render();
+    tickTimer = setInterval(render, 1000);
+  }
+
+  // UI events
+  addBtn.addEventListener('click', ()=>{
+    const tz = tzInput.value.trim();
+    if(!tz) return;
+    if(zones.includes(tz)) { tzInput.value=''; return; }
+    // Validate by trying to format once
+    try{
+      new Intl.DateTimeFormat(undefined,{timeZone:tz}).format();
+    }catch(e){
+      alert('Invalid timezone name. Use an IANA timezone like "Asia/Kolkata" or pick from suggestions.');
+      return;
+    }
+    zones.push(tz);
+    saveZones(zones);
+    tzInput.value='';
+    render();
+  });
+
+  tzInput.addEventListener('keydown', (e)=>{ if(e.key==='Enter'){ addBtn.click(); } });
+
+  resetBtn.addEventListener('click', ()=>{
+    if(!confirm('Reset clocks to defaults?')) return;
+    zones = defaultZones.slice();
+    saveZones(zones);
+    render();
+  });
+
+  hourToggle.addEventListener('change', ()=>{ render(); });
+
+  // init
+  zones = loadZones();
+  startTimer();
+})();
+</script>
+</body>
+</html>
